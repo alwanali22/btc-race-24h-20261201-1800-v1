@@ -1,207 +1,269 @@
 // SPDX-License-Identifier: MIT
-// Dip Buyer v3 — a confirmed-recovery dip buyer for the make.fun BTC race.
+// SPDX-License-Identifier: MIT
+// Recovery dip trader — a patient long-only bot for the make.fun 24h BTC race.
 //
-// Idea: buy cbBTC only after a real dip AND a real bounce. Two entry channels
-// on closes only: a deep dip off the rolling 120-bar high, or a smaller dip off
-// the 30-bar high while price sits below the slow EMA. A buy needs the close to
-// have bounced off the recent low by more than the round-trip cost / volatility
-// floor and to tick up versus the previous bar, so the bot never buys a falling
-// knife. The first leg buys 45% of equity; a second leg adds the rest (to 95%)
-// if the close falls a further 0.50% below the first fill. Exits bank a modest
-// profit, trail a pullback, cut a hard loss, or time out a stale hold; a strong
-// orderly uptrend can extend a winning hold. A 12% portfolio drawdown halts
-// new entries for the rest of the run. Everything is deterministic: closes,
-// bar sequence and the account the replay reports — no clock, no randomness,
-// no network, no stored prices.
+// The trader only steps in after the market has genuinely washed out and
+// already started to turn back up. It watches one-minute closes of cbBTC and
+// waits for one of two setups: a steep slide from the four-hour high, or a
+// milder slide from the half-hour high while the price is still trailing the
+// slow average. Either way the close must climb back above the recent trough
+// by more than the round-trip cost and the volatility floor allow, and it
+// must print higher than the bar before it — no catching a falling knife.
+// The opening slice takes 45% of the account; if the price sinks another
+// half percent under the first fill, the trader tops up to 95% in total.
+// Winners are banked early, losers are cut hard, a clean orderly climb is
+// allowed to run with a trailing leash, and a stale flat hold is closed
+// after 480 bars. After the account has given back 12% from its peak, no
+// new entries are taken for the rest of the run. The whole thing is a pure
+// function of closes and the account the replay reports: no clock, no chance,
+// no network, nothing remembered off-chain.
 
 import { runBars, type OrderInput } from './vendor/makefun-bars.ts';
 
-const CFG = {
-  fastSpan: 18, // fast EMA span (bars)
-  slowSpan: 120, // slow EMA span (bars)
-  warmup: 18, // bars before any decision
-  dip: 0.0080, // deep-dip threshold off the 120-bar high
-  sdip: 0.0035, // shallow-dip threshold off the 30-bar high
-  rebound: 0, // base rebound floor (the vol / cost floors dominate it)
-  recWin: 12, // recent-low window for the bounce confirmation (bars)
-  take: 0.0070, // take-profit from average entry cost
-  trail: 0.0025, // base trailing pullback from the peak since entry
-  stop: 0.0120, // hard stop from average entry cost
-  patience: 480, // minutes before a stale, unprofitable hold is closed
-  cooldown: 5, // bars after an exit before a new entry
-  alloc1: 0.45, // first-leg size (share of equity)
-  allocTotal: 0.95, // total size after the second leg
-  add: 0.0050, // second leg when the close falls this far below leg 1
-  trendGap: 0.0010, // fast/slow EMA gap that counts as an uptrend
-  eff: 0.45, // path-efficiency floor for an orderly trend
-  confirmVol: 1.0, // volatility multiple in the bounce-confirmation floor
-  maxSlip: 200, // max_slippage_bps on every order
+// Every tunable lives here. The numbers are the strategy; the names are mine.
+const SETTINGS = {
+  fastLen: 18, // fast average length, bars
+  slowLen: 120, // slow average length, bars
+  minBars: 18, // closes seen before any decision
+  deepDip: 0.008, // steep-slide trigger off the 120-bar high
+  shallowDip: 0.0035, // mild-slide trigger off the 30-bar high
+  bounceBase: 0, // flat floor for the bounce check
+  bounceWindow: 12, // trough window for the bounce check, bars
+  profitTarget: 0.007, // gain from average entry that banks the trade
+  trailGap: 0.0025, // base pullback that ends a trailing hold
+  lossLimit: 0.012, // loss from average entry that cuts the trade
+  maxHold: 480, // bars before a stale, unprofitable hold is closed
+  restBars: 5, // bars of quiet after an exit
+  firstSlice: 0.45, // opening slice, share of equity
+  fullSlice: 0.95, // total size after the top-up
+  secondDrop: 0.005, // extra slide under the first fill that tops up
+  trendMin: 0.001, // fast/slow gap that counts as a climb
+  orderlyMin: 0.45, // straightness floor for an orderly climb
+  volWeight: 1.0, // volatility multiple inside the bounce floor
+  slipCap: 200, // max slippage, basis points, on every order
 };
 
-export interface Obs {
-  seq: number; // bar index (1-minute bars)
-  price: number; // latest close, USDC
-  equity: number; // USDC
-  cash: number; // USDC
-  value: number; // position value at the latest close, USDC
-  cost: number; // position cost (fills, fees included), USDC
+// One bar's worth of account state, as the replay reports it.
+interface Snapshot {
+  seq: number; // bar index, one-minute bars
+  price: number; // latest close in USDC
+  equity: number; // account equity in USDC
+  cash: number; // free cash in USDC
+  value: number; // open position value at the latest close, USDC
+  cost: number; // open position cost including fees, USDC
   roundTrip: number; // estimated round-trip cost as a fraction
 }
 
-export type Decision =
+// What the trader asks for on one bar.
+type Action =
   | { kind: 'buy1' | 'buy2'; amount: number }
   | { kind: 'sell' }
   | { kind: 'hold' };
 
-// The strategy proper: pure functions of the closes and the account it is
-// handed. `update` returns what to do on this bar; the adapter turns that
-// into orders.
-export class DipBuyerV3 {
-  closes: number[] = [];
-  fast = 0;
-  slow = 0;
-  vol = 0.0005;
-  prev = 0;
-  prevFast = 0;
-  entryPrice = 0; // first leg's fill price (0 = no position)
-  entrySeq = -1;
-  peakSince = 0;
-  stage2 = false;
-  lastExit = -1e15;
-  mode = '';
-  peakEquity = 1000;
-  halted = false;
-  wasHolding = false;
+class RecoveryDipTrader {
+  private history: number[] = [];
+  private emaFast = 0;
+  private emaSlow = 0;
+  private volatility = 0.0005;
+  private lastClose = 0;
+  private lastFast = 0;
+  private fillPrice = 0;
+  private fillBar = -1;
+  private bestSinceEntry = 0;
+  private addedSecond = false;
+  private exitBar = -1e15;
+  private phase = '';
+  private bestEquity = 1000;
+  private frozen = false;
+  private inPosition = false;
 
-  // Fold one bar's close into the indicators. Call once per bar, in order.
-  noteClose(price: number): void {
-    if (this.prev > 0) {
-      const ret = Math.abs(Math.log(price / this.prev));
-      this.vol = 0.95 * this.vol + 0.05 * ret;
+  // Fold one close into the averages, the volatility gauge, and the window.
+  // Call exactly once per bar, in bar order.
+  observe(close: number): void {
+    if (this.lastClose > 0) {
+      const move = Math.abs(Math.log(close / this.lastClose));
+      this.volatility = 0.95 * this.volatility + 0.05 * move;
     }
-    this.prevFast = this.fast;
-    if (this.fast === 0) {
-      this.fast = price;
-      this.slow = price;
+    this.lastFast = this.emaFast;
+    if (this.emaFast === 0) {
+      this.emaFast = close;
+      this.emaSlow = close;
     } else {
-      this.fast += (1 - Math.exp(-1 / CFG.fastSpan)) * (price - this.fast);
-      this.slow += (1 - Math.exp(-1 / CFG.slowSpan)) * (price - this.slow);
+      const fastAlpha = 1 - Math.exp(-1 / SETTINGS.fastLen);
+      const slowAlpha = 1 - Math.exp(-1 / SETTINGS.slowLen);
+      this.emaFast += fastAlpha * (close - this.emaFast);
+      this.emaSlow += slowAlpha * (close - this.emaSlow);
     }
-    this.prev = price;
-    this.closes.push(price);
-    if (this.closes.length > 120) this.closes.shift();
+    this.lastClose = close;
+    this.history.push(close);
+    if (this.history.length > 120) this.history.shift();
   }
 
-  private highOf(n: number): number {
-    let hi = 0;
-    const rows = this.closes.slice(-n);
-    for (const p of rows) if (p > hi) hi = p;
-    return hi;
+  // Remember what a fresh buy actually filled at, so the top-up keys off
+  // the real fill instead of an assumed price.
+  recordFill(price: number): void {
+    this.fillPrice = price;
   }
 
-  private lowOf(n: number): number {
-    let lo = Infinity;
-    const rows = this.closes.slice(-n);
-    for (const p of rows) if (p < lo) lo = p;
-    return lo;
+  // The highest close of the last n bars in the window.
+  private peakOver(n: number): number {
+    let top = 0;
+    for (const p of this.history.slice(-n)) {
+      if (p > top) top = p;
+    }
+    return top;
   }
 
-  // Path efficiency over the last 60 bars: net move over total path length.
-  private efficiency(price: number): number {
-    const rows = this.closes.slice(-60);
+  // The lowest close of the last n bars in the window.
+  private troughOver(n: number): number {
+    let bottom = Infinity;
+    for (const p of this.history.slice(-n)) {
+      if (p < bottom) bottom = p;
+    }
+    return bottom;
+  }
+
+  // Straightness of the last hour: net travel over total distance walked.
+  // A clean climb scores near 1; chop scores near 0.
+  private straightness(close: number): number {
+    const rows = this.history.slice(-60);
     if (rows.length < 2) return 0;
-    let path = 0;
-    for (let i = 1; i < rows.length; i++) path += Math.abs(rows[i] - rows[i - 1]);
-    return path > 0 ? Math.abs(price - rows[0]) / path : 0;
+    let walked = 0;
+    for (let i = 1; i < rows.length; i++) {
+      walked += Math.abs(rows[i] - rows[i - 1]);
+    }
+    return walked > 0 ? Math.abs(close - rows[0]) / walked : 0;
   }
 
-  private uptrend(price: number): boolean {
-    const trend = this.slow > 0 ? this.fast / this.slow - 1 : 0;
+  // A climb counts when the fast average sits far enough above the slow one,
+  // the price sits above the fast average, the fast average itself is rising,
+  // and the path there was orderly rather than choppy.
+  private isClimbing(close: number): boolean {
+    const drift = this.emaSlow > 0 ? this.emaFast / this.emaSlow - 1 : 0;
     return (
-      trend > CFG.trendGap &&
-      price > this.fast &&
-      this.fast > this.prevFast &&
-      this.efficiency(price) > CFG.eff
+      drift > SETTINGS.trendMin &&
+      close > this.emaFast &&
+      this.emaFast > this.lastFast &&
+      this.straightness(close) > SETTINGS.orderlyMin
     );
   }
 
-  // Entry check, flat only: dip channel + confirmed bounce + uptick.
-  // Both channels are evaluated on closes only; the bounce must clear the
-  // cost/volatility floor AND the close must tick up versus the prior bar.
-  private entrySignal(o: Obs): boolean {
-    const price = o.price;
-    const dipThr = Math.max(CFG.dip, o.roundTrip * 1.2, 3 * this.vol);
-    const sdipThr = Math.max(CFG.sdip, o.roundTrip * 1.2, 3 * this.vol);
-    const deep = 1 - price / this.highOf(120) > dipThr;
-    const shallow = price < this.slow && 1 - price / this.highOf(30) > sdipThr;
-    if (!deep && !shallow) return false;
-    const confirm = Math.max(CFG.rebound, CFG.confirmVol * this.vol, 0.5 * o.roundTrip);
-    const low = this.lowOf(CFG.recWin);
-    const prevClose = this.closes.length > 1 ? this.closes[this.closes.length - 2] : price;
-    return price > low * (1 + confirm) && price > prevClose;
+  // Entry check, flat only: one of the two dip setups, plus a confirmed
+  // bounce and an uptick on the close.
+  private entryOk(s: Snapshot): boolean {
+    const price = s.price;
+    const deepFloor = Math.max(
+      SETTINGS.deepDip,
+      s.roundTrip * 1.2,
+      3 * this.volatility,
+    );
+    const shallowFloor = Math.max(
+      SETTINGS.shallowDip,
+      s.roundTrip * 1.2,
+      3 * this.volatility,
+    );
+    const washedOut = 1 - price / this.peakOver(120) > deepFloor;
+    const softDip =
+      price < this.emaSlow && 1 - price / this.peakOver(30) > shallowFloor;
+    if (!washedOut && !softDip) return false;
+    const bounceNeed = Math.max(
+      SETTINGS.bounceBase,
+      SETTINGS.volWeight * this.volatility,
+      0.5 * s.roundTrip,
+    );
+    const floor = this.troughOver(SETTINGS.bounceWindow);
+    const prior =
+      this.history.length > 1
+        ? this.history[this.history.length - 2]
+        : price;
+    return price > floor * (1 + bounceNeed) && price > prior;
   }
 
-  update(o: Obs): Decision {
-    const price = o.price;
-    if (o.equity > this.peakEquity) this.peakEquity = o.equity;
-    if (o.equity < this.peakEquity * 0.88) this.halted = true;
-    const held = o.value > 1;
-    if (held && !this.wasHolding) {
-      this.entrySeq = o.seq;
-      this.peakSince = price;
-      if (this.entryPrice === 0) this.entryPrice = price;
+  // The main decision for one bar: track the position lifecycle first,
+  // then manage an open hold, then look for a fresh entry.
+  decide(s: Snapshot): Action {
+    const price = s.price;
+    if (s.equity > this.bestEquity) this.bestEquity = s.equity;
+    if (s.equity < this.bestEquity * 0.88) this.frozen = true;
+    const holding = s.value > 1;
+    if (holding && !this.inPosition) {
+      this.fillBar = s.seq;
+      this.bestSinceEntry = price;
+      if (this.fillPrice === 0) this.fillPrice = price;
     }
-    if (!held && this.wasHolding) {
-      this.lastExit = o.seq;
-      this.mode = '';
-      this.entryPrice = 0;
-      this.stage2 = false;
+    if (!holding && this.inPosition) {
+      this.exitBar = s.seq;
+      this.phase = '';
+      this.fillPrice = 0;
+      this.addedSecond = false;
     }
-    this.wasHolding = held;
-    if (this.closes.length < CFG.warmup) return { kind: 'hold' };
-    if (held) return this.manage(o);
-    if (this.halted) return { kind: 'hold' };
-    if (o.seq - this.lastExit < CFG.cooldown) return { kind: 'hold' };
-    if (this.entrySignal(o)) {
-      this.mode = 'recovery';
-      return { kind: 'buy1', amount: CFG.alloc1 * o.equity };
+    this.inPosition = holding;
+    if (this.history.length < SETTINGS.minBars) return { kind: 'hold' };
+    if (holding) return this.handleOpen(s);
+    if (this.frozen) return { kind: 'hold' };
+    if (s.seq - this.exitBar < SETTINGS.restBars) return { kind: 'hold' };
+    if (this.entryOk(s)) {
+      this.phase = 'recovery';
+      return { kind: 'buy1', amount: SETTINGS.firstSlice * s.equity };
     }
     return { kind: 'hold' };
   }
 
-  // Position management, holding only: exits first, then the second leg.
-  private manage(o: Obs): Decision {
-    const price = o.price;
-    if (price > this.peakSince) this.peakSince = price;
-    const profit = o.cost > 0 ? o.value / o.cost - 1 : 0;
-    const age = o.seq - this.entrySeq;
-    const trailing = Math.max(CFG.trail, 4 * this.vol, 1.5 * o.roundTrip);
-    const trend = this.slow > 0 ? this.fast / this.slow - 1 : 0;
-    if (profit < -CFG.stop) return { kind: 'sell' };
-    if (profit > Math.max(CFG.take, o.roundTrip) && this.uptrend(price)) this.mode = 'trend';
-    if (this.mode === 'trend') {
-      if (1 - price / this.peakSince > trailing && (price < this.fast || trend < 0)) {
+  // Position care, holding only: exits come first, then the top-up.
+  private handleOpen(s: Snapshot): Action {
+    const price = s.price;
+    if (price > this.bestSinceEntry) this.bestSinceEntry = price;
+    const gain = s.cost > 0 ? s.value / s.cost - 1 : 0;
+    const age = s.seq - this.fillBar;
+    const pullback = Math.max(
+      SETTINGS.trailGap,
+      4 * this.volatility,
+      1.5 * s.roundTrip,
+    );
+    const drift = this.emaSlow > 0 ? this.emaFast / this.emaSlow - 1 : 0;
+    if (gain < -SETTINGS.lossLimit) return { kind: 'sell' };
+    if (
+      gain > Math.max(SETTINGS.profitTarget, s.roundTrip) &&
+      this.isClimbing(price)
+    ) {
+      this.phase = 'trend';
+    }
+    if (this.phase === 'trend') {
+      const faded =
+        1 - price / this.bestSinceEntry > pullback &&
+        (price < this.emaFast || drift < 0);
+      if (faded) return { kind: 'sell' };
+    } else {
+      if (gain >= Math.max(SETTINGS.profitTarget, s.roundTrip * 0.75)) {
         return { kind: 'sell' };
       }
-    } else {
-      if (profit >= Math.max(CFG.take, o.roundTrip * 0.75)) return { kind: 'sell' };
-      if (profit > o.roundTrip && 1 - price / this.peakSince > trailing) {
+      if (
+        gain > s.roundTrip &&
+        1 - price / this.bestSinceEntry > pullback
+      ) {
         return { kind: 'sell' };
       }
     }
-    if (age > CFG.patience && profit < o.roundTrip && !this.uptrend(price)) {
+    if (
+      age > SETTINGS.maxHold &&
+      gain < s.roundTrip &&
+      !this.isClimbing(price)
+    ) {
       return { kind: 'sell' };
     }
-    // Second leg: the close fell a further CFG.add below the first fill.
+    // Top-up: the close sank a further slice under the first fill.
     if (
-      !this.stage2 &&
-      this.entryPrice > 0 &&
-      price <= this.entryPrice * (1 - CFG.add) &&
-      o.cash > 1
+      !this.addedSecond &&
+      this.fillPrice > 0 &&
+      price <= this.fillPrice * (1 - SETTINGS.secondDrop) &&
+      s.cash > 1
     ) {
-      const amount = Math.min(o.cash, CFG.allocTotal * o.equity - o.value);
+      const amount = Math.min(
+        s.cash,
+        SETTINGS.fullSlice * s.equity - s.value,
+      );
       if (amount >= 1) {
-        this.stage2 = true;
+        this.addedSecond = true;
         return { kind: 'buy2', amount };
       }
     }
@@ -209,72 +271,74 @@ export class DipBuyerV3 {
   }
 }
 
-const bot = new DipBuyerV3();
+const trader = new RecoveryDipTrader();
 
-// The adapter: translate each batch into an observation, ask the strategy,
-// and turn its decision into at most one order. Fills are recognised only
-// from the account the replay reports; a first leg's fill price is taken
-// from the batch's fills so the second leg keys off the real fill, not an
-// assumed price.
+// The adapter: turn each replay batch into a snapshot, ask the trader, and
+// turn its answer into at most one order. Fills are read from the account
+// the replay reports, so the first slice's fill price is the real one.
 await runBars({
   onBatch(state, batch): OrderInput[] {
-    const symbol = state.hello.symbols[0]?.symbol;
-    if (!symbol) return [];
-    const bar = batch.bars.find((b) => b.symbol === symbol);
-    if (!bar) return [];
-    const close = state.close(symbol);
-    if (close === null) return [];
-    const meta = state.symbols.get(symbol);
-    if (!meta) return [];
-    const price = Number(close) / 10 ** meta.price_scale;
-    const quote = 10 ** state.hello.capital.quote_scale;
-    const held = state.positions.get(symbol);
-    const qty = held?.qty ?? 0n;
-    const value = Number(state.value(symbol, qty)) / quote;
-    const cost = Number(held?.cost ?? 0n) / quote;
-    const equity = Number(state.equity) / quote;
-    const cash = Number(state.cash) / quote;
-    // Round-trip cost estimate at the size the second leg would trade:
-    // fee + slippage each way, plus price impact on the latest close depth.
-    const impact = state.impactBps(symbol, (BigInt(950) * state.equity) / 1000n);
-    const impactFrac = impact === null ? 0 : Number(impact) / 10000;
-    const rt =
-      (2 * (state.hello.fees.fee_bps + state.hello.fees.slippage_bps)) / 10000 +
-      2 * impactFrac;
-    bot.noteClose(price);
-    // Capture a first leg's real fill price from this batch's fills. Client
-    // ids are left to the shim (auto o1, o2, ...) so no id is ever reused:
-    // a sell or a later leg must never be rejected as duplicate_client_id.
-    for (const fill of batch.fills) {
-      if (fill.status === 'filled' && fill.side === 'buy') {
-        bot.entryPrice = Number(fill.price) / 10 ** meta.price_scale;
+    const first = state.hello.symbols[0];
+    if (!first) return [];
+    const sym = first.symbol;
+    const found = batch.bars.find((b) => b.symbol === sym);
+    if (!found) return [];
+    const rawClose = state.close(sym);
+    if (rawClose === null) return [];
+    const scale = state.symbols.get(sym);
+    if (!scale) return [];
+    const px = Number(rawClose) / 10 ** scale.price_scale;
+    const unit = 10 ** state.hello.capital.quote_scale;
+    const open = state.positions.get(sym);
+    const heldQty = open?.qty ?? 0n;
+    const heldValue = Number(state.value(sym, heldQty)) / unit;
+    const heldCost = Number(open?.cost ?? 0n) / unit;
+    const funds = Number(state.equity) / unit;
+    const spare = Number(state.cash) / unit;
+    // Round-trip cost at the size the top-up would trade: fee plus slippage
+    // each way, plus the price impact measured on the latest close depth.
+    // The 950/1000 scale sizes the impact probe just under the full slice.
+    const depthHit = state.impactBps(sym, (BigInt(950) * state.equity) / 1000n);
+    const depthShare = depthHit === null ? 0 : Number(depthHit) / 10000;
+    const trip =
+      (2 * (state.hello.fees.fee_bps + state.hello.fees.slippage_bps)) /
+        10000 +
+      2 * depthShare;
+    trader.observe(px);
+    // Client ids are left to the shim (auto o1, o2, ...) so no id is ever
+    // reused: a sell or a later slice must never be rejected as a duplicate.
+    for (const f of batch.fills) {
+      if (f.status === 'filled' && f.side === 'buy') {
+        trader.recordFill(Number(f.price) / 10 ** scale.price_scale);
       }
     }
-    const decision = bot.update({
+    const call = trader.decide({
       seq: batch.seq,
-      price,
-      equity,
-      cash,
-      value,
-      cost,
-      roundTrip: rt,
+      price: px,
+      equity: funds,
+      cash: spare,
+      value: heldValue,
+      cost: heldCost,
+      roundTrip: trip,
     });
-    if (decision.kind === 'sell') {
-      if (qty === 0n) return [];
-      return [{ side: 'sell', symbol, qty, max_slippage_bps: CFG.maxSlip }];
+    if (call.kind === 'sell') {
+      if (heldQty === 0n) return [];
+      return [
+        { side: 'sell', symbol: sym, qty: heldQty, max_slippage_bps: SETTINGS.slipCap },
+      ];
     }
-    if (decision.kind === 'buy1' || decision.kind === 'buy2') {
-      const room = state.weightRoom(symbol);
-      let amount = BigInt(Math.floor(decision.amount * quote));
-      if (amount > state.cash) amount = state.cash;
-      if (amount > room) amount = room;
-      if (amount < BigInt(state.hello.fees.min_notional_quote_units)) return [];
+    if (call.kind === 'buy1' || call.kind === 'buy2') {
+      const headroom = state.weightRoom(sym);
+      let size = BigInt(Math.floor(call.amount * unit));
+      if (size > state.cash) size = state.cash;
+      if (size > headroom) size = headroom;
+      if (size < BigInt(state.hello.fees.min_notional_quote_units)) return [];
       return [
         {
           side: 'buy',
-          symbol,
-          notional_quote_units: amount,
-          max_slippage_bps: CFG.maxSlip,
+          symbol: sym,
+          notional_quote_units: size,
+          max_slippage_bps: SETTINGS.slipCap,
         },
       ];
     }

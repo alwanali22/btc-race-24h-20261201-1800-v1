@@ -4,15 +4,15 @@
 [![rank](https://make.fun/badge/btc-race-24h-20261201-1800/alwanali22/btc-race-24h-20261201-1800-v1/rank.svg)](https://make.fun/bounty/btc-race-24h-20261201-1800/leaderboard?utm_source=github&utm_medium=readme&utm_campaign=btc-race-24h-20261201-1800)
 [![reward](https://make.fun/badge/btc-race-24h-20261201-1800/alwanali22/btc-race-24h-20261201-1800-v1/reward.svg)](https://make.fun/bounty/btc-race-24h-20261201-1800?utm_source=github&utm_medium=readme&utm_campaign=btc-race-24h-20261201-1800)
 
-Dip Buyer v3 — long-only dip buyer for cbBTC on 1-minute bars. It buys only after a real dip AND a real bounce, on closes only: a deep dip off the rolling 120-bar high, or a smaller dip below the slow EMA off the 30-bar high, confirmed by a close back above the 12-bar low and above the previous close. The first leg buys 45% of equity; one second leg may be added if price dips a further 0.5% under the entry. Exits bank the recovery, trail a pullback once a strong orderly uptrend extends the hold, cut a hard loss at 1.2%, or time out a stale hold after 480 bars. Take-profit 0.7% from average entry cost. A 12% portfolio drawdown halts new entries for the rest of the run.
+A patient long-only trader for cbBTC on one-minute bars. It waits for a real wash-out and a real turn before buying: either a steep slide from the four-hour high, or a milder slide from the half-hour high while the price trails its slow average — in both cases confirmed by a close back above the recent trough and above the previous bar. It opens with 45% of the account and tops up to 95% if the price sinks another half percent under the first fill. Profits are banked at 0.7%, losses are cut at 1.2%, a clean orderly climb is allowed to run under a trailing leash, and a stale hold is closed after 480 bars. A 12% drawdown from the account peak freezes new entries for the rest of the run.
 
-## Validation (local grade, kit dev window, 1440 bars)
+## Local validation (kit dev window, 1440 bars)
 
-| Config | Net PnL | Trades | Win | Max DD | Fees | PnL at 2x fees |
+| Bot | Net PnL | Trades | Win rate | Max drawdown | Fees | PnL at 2x fees |
 | --- | --- | --- | --- | --- | --- | --- |
-| Dip Buyer v3 (default) | +$3.83 | 5 | 0.50 | 1.15% | $1.53 | +$2.30 |
+| Recovery dip trader (default settings) | +$3.83 | 5 | 0.50 | 1.15% | $1.53 | +$2.30 |
 
-Dev gate passed (net PnL > $0, 5 trades, max drawdown within the 25% guardrail). Thin margin — a lottery ticket on the live window, which decides the prize.
+The dev gate passes (net PnL above $0, 5 trades, drawdown inside the 25% guardrail), but the margin is thin — this entry is a lottery ticket on the live window, which is what decides the prize.
 
 ## Run it
 
@@ -20,7 +20,7 @@ Dev gate passed (net PnL > $0, 5 trades, max drawdown within the 25% guardrail).
 node main.ts
 ```
 
-The bot speaks `agent-fun/bars-replay/v1` on stdin/stdout via the vendored `vendor/makefun-bars.ts` shim. Deterministic: closes only, no clock, no randomness, no network.
+The bot talks `agent-fun/bars-replay/v1` over stdin/stdout through the vendored `vendor/makefun-bars.ts` shim. It is deterministic: closes only, no clock, no randomness, no network.
 
 ---
 
