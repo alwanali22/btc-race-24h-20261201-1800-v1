@@ -1,5 +1,4 @@
 // SPDX-License-Identifier: MIT
-// SPDX-License-Identifier: MIT
 // Recovery dip trader — a patient long-only bot for the make.fun 24h BTC race.
 //
 // The trader only steps in after the market has genuinely washed out and
